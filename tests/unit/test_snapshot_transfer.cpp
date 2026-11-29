@@ -1,5 +1,8 @@
 #include <chrono>
+#include <filesystem>
+#include <future>
 #include <memory>
+#include <thread>
 
 #include "rollingraft/raft_node.h"
 
@@ -173,9 +176,19 @@ TEST_F(SnapshotTransferTest, Start_UnreadableLog_ClosesAndCanRetry) {
 TEST_F(SnapshotTransferTest, Start_PartialSnapshotRead_ClosesAndCanRetry) {
   auto closes = std::make_shared<int>(0);
   auto readable = std::make_shared<bool>(false);
-  auto config = MakeConfig(1, {2, 3});
+  auto config = MakeConfig(1, {});
+  config.election_timeout_ms = 50;
+  config.heartbeat_interval_ms = 20;
+  config.data_dir = std::filesystem::temp_directory_path().string();
   config.persister_factory = [closes, readable] {
-    return std::make_unique<SnapshotReadRetryPersister>(closes, readable);
+    auto persister = std::make_unique<SnapshotReadRetryPersister>(closes, readable);
+    EXPECT_TRUE(persister->SaveState({1, -1}).ok());
+    RaftLogEntry suffix;
+    suffix.index_ = 6;
+    suffix.term_ = 1;
+    suffix.data_ = "persisted_tail";
+    EXPECT_TRUE(persister->AppendEntries({suffix}).ok());
+    return persister;
   };
   node_ = std::make_unique<RaftNode>(config, sm_);
 
@@ -194,6 +207,24 @@ TEST_F(SnapshotTransferTest, Start_PartialSnapshotRead_ClosesAndCanRetry) {
   EXPECT_EQ(*closes, 2);
   EXPECT_EQ(sm_->GetAppliedCommands(), (std::vector<std::string>{"previous", "restored"}));
   EXPECT_EQ(sm_->GetLastAppliedIndex(), 5);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!node_->IsLeader() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(node_->IsLeader());
+
+  auto applied = std::make_shared<std::promise<ApplyResult>>();
+  auto result = applied->get_future();
+  const auto proposal = node_->Propose(
+      "new_command", [applied](const ApplyResult& value) { applied->set_value(value); });
+  ASSERT_TRUE(proposal.ok()) << proposal.ToString();
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto applied_result = result.get();
+  EXPECT_TRUE(applied_result.success) << applied_result.error_message;
+  EXPECT_EQ(applied_result.applied_index, 7);
+  EXPECT_EQ(sm_->GetAppliedCommands(),
+            (std::vector<std::string>{"previous", "restored", "persisted_tail", "new_command"}));
 }
 
 TEST_F(SnapshotTransferTest, Start_RejectedSnapshot_ReturnsError) {

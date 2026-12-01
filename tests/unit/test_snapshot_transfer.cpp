@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #include "rollingraft/raft_node.h"
@@ -174,6 +175,28 @@ TEST_F(SnapshotTransferTest, Start_UnreadableLog_ClosesAndCanRetry) {
 }
 
 TEST_F(SnapshotTransferTest, Start_PartialSnapshotRead_ClosesAndCanRetry) {
+  class RecordingStateMachine : public MockStateMachine {
+   public:
+    ApplyResult Apply(std::span<const uint8_t> data, uint64_t index) override {
+      {
+        std::lock_guard lock(recording_mutex_);
+        applied_indices_.push_back(index);
+      }
+      return MockStateMachine::Apply(data, index);
+    }
+
+    std::vector<uint64_t> AppliedIndices() const {
+      std::lock_guard lock(recording_mutex_);
+      return applied_indices_;
+    }
+
+   private:
+    mutable std::mutex recording_mutex_;
+    std::vector<uint64_t> applied_indices_;
+  };
+
+  auto recording_sm = std::make_shared<RecordingStateMachine>();
+  sm_ = recording_sm;
   auto closes = std::make_shared<int>(0);
   auto readable = std::make_shared<bool>(false);
   auto config = MakeConfig(1, {});
@@ -183,11 +206,16 @@ TEST_F(SnapshotTransferTest, Start_PartialSnapshotRead_ClosesAndCanRetry) {
   config.persister_factory = [closes, readable] {
     auto persister = std::make_unique<SnapshotReadRetryPersister>(closes, readable);
     EXPECT_TRUE(persister->SaveState({1, -1}).ok());
+    // The persisted prefix can still be present if compaction has not removed it.
+    RaftLogEntry covered;
+    covered.index_ = 5;
+    covered.term_ = 1;
+    covered.data_ = "restored";
     RaftLogEntry suffix;
     suffix.index_ = 6;
     suffix.term_ = 1;
     suffix.data_ = "persisted_tail";
-    EXPECT_TRUE(persister->AppendEntries({suffix}).ok());
+    EXPECT_TRUE(persister->AppendEntries({covered, suffix}).ok());
     return persister;
   };
   node_ = std::make_unique<RaftNode>(config, sm_);
@@ -223,6 +251,7 @@ TEST_F(SnapshotTransferTest, Start_PartialSnapshotRead_ClosesAndCanRetry) {
   const auto applied_result = result.get();
   EXPECT_TRUE(applied_result.success) << applied_result.error_message;
   EXPECT_EQ(applied_result.applied_index, 7);
+  EXPECT_EQ(recording_sm->AppliedIndices(), (std::vector<uint64_t>{6, 7}));
   EXPECT_EQ(sm_->GetAppliedCommands(),
             (std::vector<std::string>{"previous", "restored", "persisted_tail", "new_command"}));
 }

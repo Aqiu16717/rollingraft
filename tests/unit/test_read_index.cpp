@@ -1,3 +1,4 @@
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <future>
@@ -83,15 +84,16 @@ TEST_F(ReadIndexTest, ReadIndex_ReturnsNotLeader) {
   EXPECT_NE(status.ToString().find("leader"), std::string::npos) << status.ToString();
 }
 
-TEST_F(ReadIndexTest, Leader_WaitsForCommittedEntryToApply) {
+TEST_F(ReadIndexTest, Leader_ReleasesReadsAtTheirOwnAppliedIndex) {
   class BlockingStateMachine : public MockStateMachine {
    public:
-    explicit BlockingStateMachine(std::shared_future<void> release)
-        : release_(std::move(release)) {}
+    explicit BlockingStateMachine(std::array<std::shared_future<void>, 2> releases)
+        : releases_(std::move(releases)) {}
 
     ApplyResult Apply(std::span<const uint8_t> data, uint64_t index) override {
-      apply_started.set_value(index);
-      if (release_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+      const auto slot = next_apply_++;
+      apply_started.at(slot).set_value(index);
+      if (releases_.at(slot).wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
         ApplyResult failed;
         failed.error_message = "Timed out waiting to release test apply";
         return failed;
@@ -99,15 +101,19 @@ TEST_F(ReadIndexTest, Leader_WaitsForCommittedEntryToApply) {
       return MockStateMachine::Apply(data, index);
     }
 
-    std::promise<uint64_t> apply_started;
+    std::array<std::promise<uint64_t>, 2> apply_started;
 
    private:
-    std::shared_future<void> release_;
+    std::array<std::shared_future<void>, 2> releases_;
+    size_t next_apply_ = 0;
   };
 
-  std::promise<void> release_apply;
-  auto state_machine = std::make_shared<BlockingStateMachine>(release_apply.get_future().share());
-  auto apply_started = state_machine->apply_started.get_future();
+  std::promise<void> release_first;
+  std::promise<void> release_second;
+  auto state_machine = std::make_shared<BlockingStateMachine>(
+      std::array{release_first.get_future().share(), release_second.get_future().share()});
+  auto first_apply_started = state_machine->apply_started[0].get_future();
+  auto second_apply_started = state_machine->apply_started[1].get_future();
   auto config = MakeConfig(1, {});
   config.election_timeout_ms = 50;
   config.heartbeat_interval_ms = 20;
@@ -123,21 +129,40 @@ TEST_F(ReadIndexTest, Leader_WaitsForCommittedEntryToApply) {
   }
   ASSERT_TRUE(node_->IsLeader());
 
-  const auto proposal = node_->Propose("visible_after_apply", [](const ApplyResult&) {});
-  ASSERT_TRUE(proposal.ok()) << proposal.ToString();
-  ASSERT_EQ(apply_started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  const auto committed_index = apply_started.get();
-  ASSERT_EQ(node_->GetCommitIndex(), committed_index);
+  ASSERT_TRUE(node_->Propose("first", [](const ApplyResult&) {}).ok());
+  ASSERT_EQ(first_apply_started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto first_index = first_apply_started.get();
+  ASSERT_EQ(node_->GetCommitIndex(), first_index);
   EXPECT_TRUE(state_machine->GetAppliedCommands().empty());
 
-  auto read = std::make_shared<std::promise<std::vector<std::string>>>();
-  auto result = read->get_future();
-  const auto status = node_->ReadIndex(
-      [read, state_machine] { read->set_value(state_machine->GetAppliedCommands()); });
-  ASSERT_TRUE(status.ok()) << status.ToString();
-  EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  const auto request_read = [&] {
+    auto observed = std::make_shared<std::promise<std::vector<std::string>>>();
+    auto result = observed->get_future();
+    const auto status = node_->ReadIndex(
+        [observed, state_machine] { observed->set_value(state_machine->GetAppliedCommands()); });
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    return result;
+  };
+  auto first_read = request_read();
 
-  release_apply.set_value();
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  EXPECT_EQ(result.get(), std::vector<std::string>{"visible_after_apply"});
+  ASSERT_TRUE(node_->Propose("second", [](const ApplyResult&) {}).ok());
+  const auto commit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (node_->GetCommitIndex() == first_index &&
+         std::chrono::steady_clock::now() < commit_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(node_->GetCommitIndex(), first_index + 1);
+  auto second_read = request_read();
+  EXPECT_EQ(first_read.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+  release_first.set_value();
+  ASSERT_EQ(second_apply_started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_EQ(second_apply_started.get(), first_index + 1);
+  ASSERT_EQ(first_read.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_EQ(first_read.get(), std::vector<std::string>{"first"});
+  EXPECT_EQ(second_read.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+  release_second.set_value();
+  ASSERT_EQ(second_read.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_EQ(second_read.get(), (std::vector<std::string>{"first", "second"}));
 }

@@ -61,6 +61,7 @@ struct PendingReadIndex {
   std::function<void()> callback;                    // Completion callback
   std::chrono::steady_clock::time_point start_time;  // Request timestamp
   std::set<NodeId> acks;                             // Nodes that acknowledged
+  Term quorum_term = 0;                              // Term of a leader quorum read
   bool heartbeats_sent = false;                      // Whether heartbeats were sent
 };
 

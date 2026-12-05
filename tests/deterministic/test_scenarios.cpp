@@ -144,6 +144,38 @@ TEST(DeterministicScenario, LeaderLeaseExpiresOnSimulatedClock) {
       << "expired lease must fall back to quorum heartbeats";
 }
 
+TEST(DeterministicScenario, ReadIndexWaitsForQuorumAfterPartition) {
+  TestCluster cluster({.num_nodes = 3, .seed = 29, .leader_lease_enabled = false});
+  cluster.StartAll();
+  cluster.RunUntilLeaderElected();
+  const auto leader = cluster.GetLeaderId();
+  ASSERT_NE(leader, -1);
+  ASSERT_TRUE(cluster.ProposeToLeader("committed_before_partition").ok());
+  const auto index = cluster.GetCommitIndex(leader);
+  ASSERT_GT(index, 0);
+  cluster.RunUntilCommit(index);
+
+  std::vector<NodeId> peers;
+  for (NodeId id = 0; id < 3; ++id) {
+    if (id != leader) {
+      peers.push_back(id);
+    }
+  }
+  auto* node = cluster.GetNode(leader);
+  const auto term = node->CurrentTerm();
+  cluster.Partition({leader}, peers);
+  auto read_count = std::make_shared<std::atomic<int>>(0);
+  ASSERT_TRUE(node->ReadIndex([read_count] { ++*read_count; }).ok());
+  cluster.RunFor(100);
+  EXPECT_EQ(read_count->load(), 0);
+
+  cluster.HealAllPartitions();
+  cluster.RunFor(100);
+  EXPECT_TRUE(node->IsLeader());
+  EXPECT_EQ(node->CurrentTerm(), term);
+  EXPECT_EQ(read_count->load(), 1);
+}
+
 // ========== Scenario: membership change (add then remove) ==========
 // Adding a voter and removing it must commit and converge on all nodes.
 TEST(DeterministicScenario, MembershipAddRemoveConverges) {

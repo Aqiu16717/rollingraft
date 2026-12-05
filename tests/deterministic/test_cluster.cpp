@@ -61,6 +61,7 @@ void TestCluster::StartNode(NodeId id) {
     }
   }
   config.check_quorum_enabled = options_.check_quorum_enabled;
+  config.leader_lease_enabled = options_.leader_lease_enabled;
   config.pre_vote_enabled = false;  // Pre-vote timing sensitive in simulated tests
   config.timer_factory = [this]() { return std::make_unique<SimulatedTimerService>(clock_.get()); };
   config.persister_factory = []() { return nullptr; };

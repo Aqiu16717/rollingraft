@@ -324,11 +324,12 @@ void RaftNode::RaftNodeImpl::SendAppendEntriesToPeerLocked(NodeId peer_id) {
 
   {
     auto cfg = runtime_config_->Get();
+    const auto read_limit = group_->next_read_id_;
     infra_->network_->SendRpc(
         peer_id, it_addr->second, data, req.correlation_id_,
         std::chrono::milliseconds(cfg.rpc_timeout_ms),
-        [weak_self = weak_from_this(), this, peer_id, is_heartbeat](
-            const std::string& resp, bool success, const std::string& error) {
+        [weak_self = weak_from_this(), this, peer_id, is_heartbeat, sent_term = req.term_,
+         read_limit](const std::string& resp, bool success, const std::string& error) {
           auto keep_alive = weak_self.lock();
           if (!keep_alive) {
             return;
@@ -350,6 +351,9 @@ void RaftNode::RaftNodeImpl::SendAppendEntriesToPeerLocked(NodeId peer_id) {
             HandleHeartbeatResponse(peer_id, response);
           } else {
             HandleAppendEntriesResponse(peer_id, response);
+          }
+          if (response.success_ && response.term_ == sent_term) {
+            AcknowledgeReplicatedReads(peer_id, sent_term, read_limit);
           }
         });
   }
@@ -508,16 +512,6 @@ void RaftNode::RaftNodeImpl::HandleAppendEntriesResponse(NodeId from,
       UpdateLeaderLeaseMetricLocked();
     }
 
-    // Coalescing: regular heartbeat acks also count for ReadIndex,
-    // so insert acks for all pending reads from this peer.
-    if (!group_->pending_reads_.empty()) {
-      std::shared_lock<std::shared_mutex> lock_m(group_->membership_mtx_);
-      std::lock_guard<std::mutex> lock_a(group_->applier_mtx_);
-      for (auto& [read_id, read_req] : group_->pending_reads_) {
-        read_req.acks.insert(from);
-      }
-    }
-
     // Try to commit
     TryCommitLocked();
 
@@ -658,15 +652,27 @@ void RaftNode::RaftNodeImpl::HandleHeartbeatResponse(NodeId from,
     }
     UpdateLeaderLeaseMetricLocked();
   }
+}
 
-  // Coalescing: heartbeat acks also count for ReadIndex
-  if (!group_->pending_reads_.empty()) {
-    std::shared_lock<std::shared_mutex> lock_m(group_->membership_mtx_);
-    std::lock_guard<std::mutex> lock_a(group_->applier_mtx_);
-    for (auto& [read_id, read_req] : group_->pending_reads_) {
-      read_req.acks.insert(from);
+void RaftNode::RaftNodeImpl::AcknowledgeReplicatedReads(NodeId from, Term term,
+                                                        uint64_t read_limit) {
+  std::lock_guard lock_e(group_->election_mtx_);
+  if (!IsRunning() || group_->role_ != RaftNodeRole::LEADER || group_->current_term_ != term) {
+    return;
+  }
+  std::lock_guard lock_r(group_->replication_mtx_);
+  std::shared_lock lock_m(group_->membership_mtx_);
+  std::lock_guard lock_a(group_->applier_mtx_);
+  if (group_->pending_reads_.empty()) {
+    return;
+  }
+  // Ignore reads registered after the RPC was sent, even in the same term.
+  for (auto& [read_id, read] : group_->pending_reads_) {
+    if (read_id < read_limit && read.heartbeats_sent && read.quorum_term == term) {
+      read.acks.insert(from);
     }
   }
+  ProcessPendingReadsLocked(/*defer_callbacks=*/true);
 }
 
 void RaftNode::RaftNodeImpl::CheckQuorumLocked() {

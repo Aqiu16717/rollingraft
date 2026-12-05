@@ -380,7 +380,7 @@ void RaftNode::RaftNodeImpl::HandleReadIndexAckLocked(NodeId from, uint64_t read
   }
 }
 
-void RaftNode::RaftNodeImpl::ProcessPendingReadsLocked() {
+void RaftNode::RaftNodeImpl::ProcessPendingReadsLocked(bool defer_callbacks) {
   std::vector<uint64_t> completed_reads;
 
   for (auto& [read_id, read_req] : group_->pending_reads_) {
@@ -416,6 +416,10 @@ void RaftNode::RaftNodeImpl::ProcessPendingReadsLocked() {
       }
 
       LOG_DEBUG("Completing ReadIndex {}", read_id);
+      if (defer_callbacks) {
+        timer_->SetTimeout(std::chrono::milliseconds(0), std::move(callback));
+        continue;
+      }
       // RAII guard ensures lock is reacquired even if callback throws
       struct LockReacquireGuard {
         std::mutex& m;

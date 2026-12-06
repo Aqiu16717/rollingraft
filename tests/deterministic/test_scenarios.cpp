@@ -165,7 +165,13 @@ TEST(DeterministicScenario, ReadIndexWaitsForQuorumAfterPartition) {
   const auto term = node->CurrentTerm();
   cluster.Partition({leader}, peers);
   auto read_count = std::make_shared<std::atomic<int>>(0);
-  ASSERT_TRUE(node->ReadIndex([read_count] { ++*read_count; }).ok());
+  ASSERT_TRUE(node->ReadIndex([node, read_count, term, index] {
+                    // These API calls acquire the election and replication locks.
+                    EXPECT_EQ(node->CurrentTerm(), term);
+                    EXPECT_EQ(node->GetCommitIndex(), index);
+                    ++*read_count;
+                  })
+                  .ok());
   cluster.RunFor(100);
   EXPECT_EQ(read_count->load(), 0);
 
@@ -173,6 +179,8 @@ TEST(DeterministicScenario, ReadIndexWaitsForQuorumAfterPartition) {
   cluster.RunFor(100);
   EXPECT_TRUE(node->IsLeader());
   EXPECT_EQ(node->CurrentTerm(), term);
+  ASSERT_EQ(read_count->load(), 1);
+  cluster.RunFor(150);
   EXPECT_EQ(read_count->load(), 1);
 }
 

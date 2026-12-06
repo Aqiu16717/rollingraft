@@ -187,7 +187,8 @@ class RaftNode::RaftNodeImpl : public std::enable_shared_from_this<RaftNodeImpl>
   // ReadIndex related
   void BroadcastReadIndexHeartbeatsLocked(uint64_t read_id);
   void HandleReadIndexAckLocked(NodeId from, uint64_t read_id);
-  void ProcessPendingReadsLocked();
+  void AcknowledgeReplicatedReads(NodeId from, Term term, uint64_t read_limit);
+  void ProcessPendingReadsLocked(bool defer_callbacks = false);
 
   // Dead node detection & auto-removal (leader only)
   void MaybeRemoveDeadNodesLocked();

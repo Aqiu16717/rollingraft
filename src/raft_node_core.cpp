@@ -1250,6 +1250,7 @@ Status RaftNode::RaftNodeImpl::ReadIndex(std::function<void()> callback) {
     } else {
       // Fallback to normal ReadIndex with heartbeat broadcast
       read_req.heartbeats_sent = true;
+      read_req.quorum_term = group_->current_term_;
       read_req.acks.insert(group_->server_id_);  // Leader acknowledges itself
       LOG_INFO("Node {} ReadIndex request {} at commit_index {} (heartbeat)", group_->server_id_,
                read_id, group_->commit_index_);

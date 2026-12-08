@@ -1,8 +1,10 @@
 #include <chrono>
 #include <memory>
+#include <thread>
 
 #include "rollingraft/raft_node.h"
 
+#include "mock/mock_network.h"
 #include "mock/mock_persister.h"
 #include "mock/mock_state_machine.h"
 #include "test_port.h"
@@ -45,6 +47,24 @@ class MembershipChangeTest : public ::testing::Test {
     return config;
   }
 
+  void StartSingleNodeLeader() {
+    auto config = MakeConfig(1, {});
+    config.pre_vote_enabled = false;
+    config.election_timeout_ms = 50;
+    config.heartbeat_interval_ms = 20;
+    config.network_factory = [] { return std::make_unique<MockNetworkTransport>(); };
+    config.persister_factory = []() -> std::unique_ptr<Persister> { return nullptr; };
+    node_ = std::make_unique<RaftNode>(config, sm_);
+    const auto status = node_->Start();
+    ASSERT_TRUE(status.ok()) << status.ToString();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!node_->IsLeader() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(node_->IsLeader());
+  }
+
   std::shared_ptr<MockStateMachine> sm_;
   std::unique_ptr<RaftNode> node_;
   std::vector<uint16_t> ports_;
@@ -84,24 +104,27 @@ TEST_F(MembershipChangeTest, RemoveNode_RejectedIfNotLeader) {
   EXPECT_FALSE(status.ok());
 }
 
-TEST_F(MembershipChangeTest, AddNode_RejectedIfAlreadyInCluster) {
-  auto config = MakeConfig(1, {2, 3});
-  node_ = std::make_unique<RaftNode>(config, sm_);
-  EXPECT_TRUE(node_->Start().ok());
+TEST_F(MembershipChangeTest, AddNode_LeaderRejectsExistingVoter) {
+  ASSERT_NO_FATAL_FAILURE(StartSingleNodeLeader());
+  const auto voters = node_->GetConfig().nodes;
+  ASSERT_EQ(voters.size(), 1u);
 
-  // Cannot add node that already exists
-  auto status = node_->AddNode(2, "127.0.0.1:9002");
-  EXPECT_FALSE(status.ok());
+  const auto status = node_->AddNode(voters.front(), "127.0.0.1:9002");
+  ASSERT_FALSE(status.ok());
+  EXPECT_EQ(status.GetMessage(), "Node already in cluster");
+  EXPECT_EQ(node_->GetConfig().nodes, voters);
 }
 
-TEST_F(MembershipChangeTest, RemoveNode_RejectedIfNotInCluster) {
-  auto config = MakeConfig(1, {2, 3});
-  node_ = std::make_unique<RaftNode>(config, sm_);
-  EXPECT_TRUE(node_->Start().ok());
+TEST_F(MembershipChangeTest, RemoveNode_LeaderRejectsUnknownVoter) {
+  ASSERT_NO_FATAL_FAILURE(StartSingleNodeLeader());
+  const auto before = node_->GetConfig();
+  constexpr NodeId unknown_voter = 99;
+  ASSERT_FALSE(before.Contains(unknown_voter));
 
-  // Cannot remove node that doesn't exist
-  auto status = node_->RemoveNode(99);
-  EXPECT_FALSE(status.ok());
+  const auto status = node_->RemoveNode(unknown_voter);
+  ASSERT_FALSE(status.ok());
+  EXPECT_EQ(status.GetMessage(), "Node not in cluster");
+  EXPECT_EQ(node_->GetConfig().nodes, before.nodes);
 }
 
 // Note: Testing successful membership change requires:

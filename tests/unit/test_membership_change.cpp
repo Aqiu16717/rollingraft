@@ -44,6 +44,8 @@ class MembershipChangeTest : public ::testing::Test {
       config.peer_node_ids.push_back(8000 + peer_id);
     }
 
+    config.network_factory = [] { return std::make_unique<MockNetworkTransport>(); };
+    config.persister_factory = []() -> std::unique_ptr<Persister> { return nullptr; };
     return config;
   }
 
@@ -52,8 +54,6 @@ class MembershipChangeTest : public ::testing::Test {
     config.pre_vote_enabled = false;
     config.election_timeout_ms = 50;
     config.heartbeat_interval_ms = 20;
-    config.network_factory = [] { return std::make_unique<MockNetworkTransport>(); };
-    config.persister_factory = []() -> std::unique_ptr<Persister> { return nullptr; };
     node_ = std::make_unique<RaftNode>(config, sm_);
     const auto status = node_->Start();
     ASSERT_TRUE(status.ok()) << status.ToString();
@@ -87,21 +87,29 @@ TEST_F(MembershipChangeTest, GetConfig_InitiallyContainsSelfAndPeers) {
 TEST_F(MembershipChangeTest, AddNode_RejectedIfNotLeader) {
   auto config = MakeConfig(1, {2, 3});
   node_ = std::make_unique<RaftNode>(config, sm_);
-  EXPECT_TRUE(node_->Start().ok());
+  const auto startup = node_->Start();
+  ASSERT_TRUE(startup.ok()) << startup.ToString();
+  const auto before = node_->GetConfig();
+  constexpr NodeId candidate = 8004;
+  ASSERT_FALSE(before.Contains(candidate));
 
-  // As follower, AddNode should fail
-  auto status = node_->AddNode(4, "127.0.0.1:9004");
-  EXPECT_FALSE(status.ok());
+  const auto status = node_->AddNode(candidate, "127.0.0.1:9004");
+  EXPECT_TRUE(status.IsNotLeader()) << status.ToString();
+  EXPECT_EQ(node_->GetConfig().nodes, before.nodes);
 }
 
 TEST_F(MembershipChangeTest, RemoveNode_RejectedIfNotLeader) {
   auto config = MakeConfig(1, {2, 3});
   node_ = std::make_unique<RaftNode>(config, sm_);
-  EXPECT_TRUE(node_->Start().ok());
+  const auto startup = node_->Start();
+  ASSERT_TRUE(startup.ok()) << startup.ToString();
+  const auto before = node_->GetConfig();
+  const NodeId voter = config.peer_node_ids.front();
+  ASSERT_TRUE(before.Contains(voter));
 
-  // As follower, RemoveNode should fail
-  auto status = node_->RemoveNode(2);
-  EXPECT_FALSE(status.ok());
+  const auto status = node_->RemoveNode(voter);
+  EXPECT_TRUE(status.IsNotLeader()) << status.ToString();
+  EXPECT_EQ(node_->GetConfig().nodes, before.nodes);
 }
 
 TEST_F(MembershipChangeTest, AddNode_LeaderRejectsExistingVoter) {

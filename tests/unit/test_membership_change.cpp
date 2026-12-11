@@ -135,6 +135,33 @@ TEST_F(MembershipChangeTest, RemoveNode_LeaderRejectsUnknownVoter) {
   EXPECT_EQ(node_->GetConfig().nodes, before.nodes);
 }
 
+TEST_F(MembershipChangeTest, LeaderRejectsChangesWhileAddIsPending) {
+  ASSERT_NO_FATAL_FAILURE(StartSingleNodeLeader());
+  const auto before = node_->GetConfig();
+  ASSERT_EQ(before.nodes.size(), 1u);
+  const auto commit_index = node_->GetCommitIndex();
+
+  constexpr NodeId first_candidate = 8004;
+  constexpr NodeId second_candidate = 8005;
+  // The mock transport never acknowledges replication of the new configuration.
+  const auto first_add = node_->AddNode(first_candidate, "127.0.0.1:9004");
+  ASSERT_TRUE(first_add.ok()) << first_add.ToString();
+  ASSERT_EQ(node_->GetCommitIndex(), commit_index);
+
+  const auto second_add = node_->AddNode(second_candidate, "127.0.0.1:9005");
+  ASSERT_FALSE(second_add.ok());
+  EXPECT_EQ(second_add.GetMessage(),
+            "A membership change is already in progress; wait for it to commit");
+
+  const auto remove = node_->RemoveNode(before.nodes.front());
+  ASSERT_FALSE(remove.ok());
+  EXPECT_EQ(remove.GetMessage(),
+            "A membership change is already in progress; wait for it to commit");
+  EXPECT_TRUE(node_->IsLeader());
+  EXPECT_EQ(node_->GetConfig().nodes, before.nodes);
+  EXPECT_EQ(node_->GetCommitIndex(), commit_index);
+}
+
 // Note: Testing successful membership change requires:
 // 1. Becoming leader (need vote responses)
 // 2. Log replication to apply config change

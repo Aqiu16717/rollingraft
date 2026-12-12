@@ -647,7 +647,7 @@ TEST_F(MultiRaft2GroupsTest, OfflineBackupRestoresBothGroups) {
   ASSERT_FALSE(HasFatalFailure());
 
   std::unordered_map<uint64_t, std::vector<std::string>> expected;
-  auto wait_for_commands = [&]() {
+  auto wait_for_commands = [&](const char* phase) -> ::testing::AssertionResult {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     while (std::chrono::steady_clock::now() < deadline) {
       bool complete = true;
@@ -657,11 +657,24 @@ TEST_F(MultiRaft2GroupsTest, OfflineBackupRestoresBothGroups) {
         }
       }
       if (complete) {
-        return true;
+        return ::testing::AssertionSuccess();
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    return false;
+    auto failure = ::testing::AssertionFailure();
+    failure << "Command histories did not converge " << phase;
+    for (const auto& [group_id, commands] : expected) {
+      const auto& replicas = state_machines_.at(group_id);
+      for (size_t i = 0; i < replicas.size(); ++i) {
+        const auto actual = replicas[i]->GetAppliedCommands();
+        if (actual != commands) {
+          failure << "\nGroup " << group_id << ", node " << i + 1 << ": expected "
+                  << ::testing::PrintToString(commands) << ", applied "
+                  << ::testing::PrintToString(actual);
+        }
+      }
+    }
+    return failure;
   };
   auto write_commands = [&](const std::string& phase) {
     for (uint64_t group_id = 1; group_id <= 2; ++group_id) {
@@ -683,7 +696,7 @@ TEST_F(MultiRaft2GroupsTest, OfflineBackupRestoresBothGroups) {
 
   write_commands("before_snapshot");
   ASSERT_FALSE(HasFatalFailure());
-  ASSERT_TRUE(wait_for_commands());
+  ASSERT_TRUE(wait_for_commands("before taking snapshots"));
   for (uint64_t group_id = 1; group_id <= 2; ++group_id) {
     auto* leader = GetLeader(group_id);
     ASSERT_NE(leader, nullptr);
@@ -691,7 +704,7 @@ TEST_F(MultiRaft2GroupsTest, OfflineBackupRestoresBothGroups) {
   }
   write_commands("after_snapshot");
   ASSERT_FALSE(HasFatalFailure());
-  ASSERT_TRUE(wait_for_commands());
+  ASSERT_TRUE(wait_for_commands("after taking snapshots"));
 
   // Only closed stores may be copied. Keep node identities paired with their
   // directories, and restore into different paths so the originals cannot
@@ -713,5 +726,5 @@ TEST_F(MultiRaft2GroupsTest, OfflineBackupRestoresBothGroups) {
   // A new proposal commits the recovered log tail in the new election term.
   write_commands("after_restore");
   ASSERT_FALSE(HasFatalFailure());
-  ASSERT_TRUE(wait_for_commands()) << "Both groups must recover exact, isolated command histories";
+  ASSERT_TRUE(wait_for_commands("after restoring the backup"));
 }

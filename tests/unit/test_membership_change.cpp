@@ -1,4 +1,5 @@
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <thread>
 
@@ -49,11 +50,23 @@ class MembershipChangeTest : public ::testing::Test {
     return config;
   }
 
-  void StartSingleNodeLeader() {
+  void StartSingleNodeLeader(const std::vector<NodeId>& learners = {}) {
     auto config = MakeConfig(1, {});
     config.pre_vote_enabled = false;
     config.election_timeout_ms = 50;
     config.heartbeat_interval_ms = 20;
+    if (!learners.empty()) {
+      PersistentState state{};
+      state.cluster_version = 1;
+      state.cluster_nodes = {config.node_id};
+      state.cluster_learners = learners;
+      config.data_dir = std::filesystem::temp_directory_path().string();
+      config.persister_factory = [state] {
+        auto persister = std::make_unique<MockPersister>();
+        EXPECT_TRUE(persister->SaveState(state).ok());
+        return persister;
+      };
+    }
     node_ = std::make_unique<RaftNode>(config, sm_);
     const auto status = node_->Start();
     ASSERT_TRUE(status.ok()) << status.ToString();
@@ -159,6 +172,34 @@ TEST_F(MembershipChangeTest, LeaderRejectsChangesWhileAddIsPending) {
             "A membership change is already in progress; wait for it to commit");
   EXPECT_TRUE(node_->IsLeader());
   EXPECT_EQ(node_->GetConfig().nodes, before.nodes);
+  EXPECT_EQ(node_->GetCommitIndex(), commit_index);
+}
+
+TEST_F(MembershipChangeTest, LeaderRejectsLearnerChangesWhileAddIsPending) {
+  constexpr NodeId learner = 8002;
+  ASSERT_NO_FATAL_FAILURE(StartSingleNodeLeader({learner}));
+  const auto before = node_->GetConfig();
+  ASSERT_TRUE(before.IsLearner(learner));
+  const auto commit_index = node_->GetCommitIndex();
+
+  constexpr NodeId candidate = 8004;
+  const auto first_add = node_->AddNode(candidate, "127.0.0.1:9004");
+  ASSERT_TRUE(first_add.ok()) << first_add.ToString();
+  ASSERT_EQ(node_->GetCommitIndex(), commit_index);
+
+  constexpr NodeId new_learner = 8005;
+  const auto add_learner = node_->AddLearner(new_learner, "127.0.0.1:9005");
+  ASSERT_FALSE(add_learner.ok());
+  EXPECT_EQ(add_learner.GetMessage(),
+            "A membership change is already in progress; wait for it to commit");
+
+  const auto promote = node_->PromoteLearner(learner);
+  ASSERT_FALSE(promote.ok());
+  EXPECT_EQ(promote.GetMessage(),
+            "A membership change is already in progress; wait for it to commit");
+  const auto after = node_->GetConfig();
+  EXPECT_EQ(after.nodes, before.nodes);
+  EXPECT_EQ(after.learners, before.learners);
   EXPECT_EQ(node_->GetCommitIndex(), commit_index);
 }
 

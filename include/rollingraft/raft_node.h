@@ -408,16 +408,15 @@ class RaftNode {
                       std::function<void(const std::vector<ApplyResult>& results)> callback);
 
   /**
-   * Perform a linearizable read.
+   * Request a linearizable read barrier.
    *
-   * Ensures the node is still the leader by exchanging heartbeats
-   * with a majority of the cluster. Callback is invoked when it's
-   * safe to read from the state machine.
+   * The leader uses a valid lease when enabled or obtains quorum confirmation.
+   * A follower may forward the barrier request to its known leader. The
+   * callback runs when the local state machine has applied the read index.
    *
-   * Only the leader can perform linearizable reads.
-   *
-   * @param callback Invoked when read is safe to proceed
-   * @return Status::OK() if read was initiated
+   * @param callback Invoked when the read can proceed
+   * @return Status::OK() if the barrier was initiated
+   * @note The callback has no failure result. Use an application deadline when waiting.
    */
   Status ReadIndex(std::function<void()> callback);
 

@@ -121,15 +121,9 @@ Status ProposeBatch(
 Status ReadIndex(std::function<void()> callback);
 ```
 
-`ReadIndex` ensures the node is still leader by exchanging heartbeats with a majority, then invokes the callback when it's safe to read from the state machine.
+`ReadIndex` starts a read barrier. The leader uses a valid lease when enabled or confirms leadership with a quorum. A follower with a known leader may forward the request and wait for that index to be applied locally.
 
-**Usage pattern:**
-```cpp
-node.ReadIndex([sm]() {
-  auto result = sm->Query("get counter");
-  std::cout << result.response << "\n";
-});
-```
+Check the returned `Status` first. Success means the barrier was initiated. Read the state machine in the callback, which runs after the local state machine has applied the read index. Use an application deadline when waiting for the callback, and keep any captured state valid if the callback runs after that deadline.
 
 ### Membership Management
 
@@ -750,26 +744,7 @@ status = node.Propose("transfer $100", callback, session_id, seq_num);
 
 ### 8.5 Linearizable Read
 
-Two approaches for consistent reads:
-
-**Approach A: ReadIndex (recommended)**
-```cpp
-node.ReadIndex([sm]() {
-  // Safe to read — leader confirmed, index applied
-  auto result = sm->Query("get counter");
-});
-```
-
-**Approach B: Leader Lease (faster, slightly relaxed)**
-```cpp
-// Enabled by default via config.leader_lease_enabled
-// Leader skips heartbeat broadcast if lease is valid
-// ~5-10x faster than ReadIndex for read-heavy workloads
-```
-
-**Trade-offs:**
-- `ReadIndex`: Strongest guarantee, but requires RTT to majority
-- `Leader Lease`: Faster, but may serve slightly stale data during network partitions
+Use [ReadIndex](#linearizable-reads) before querying the local state machine. Set `leader_lease_enabled = false` to require quorum confirmation for each leader read, even while a lease would otherwise be valid. With either setting, the callback waits for local application of the read index.
 
 ---
 

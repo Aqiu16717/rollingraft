@@ -225,7 +225,9 @@ TEST_F(LogPersisterTest, AppendSyncReturnsErrorOnFailure) {
 
   auto status = persister_->AppendSync(MakeEntry(1, 1, "cmd"));
 
-  EXPECT_FALSE(status.ok());
+  ASSERT_FALSE(status.ok());
+  EXPECT_NE(status.GetMessage().find("disk full"), std::string::npos);
+  EXPECT_EQ(mock_persister_ptr_->EntryCount(), 0u);
 }
 
 TEST_F(LogPersisterTest, RecoversWhenDiskSpaceAvailable) {

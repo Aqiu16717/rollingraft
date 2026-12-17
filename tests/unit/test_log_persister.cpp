@@ -235,20 +235,28 @@ TEST_F(LogPersisterTest, RecoversWhenDiskSpaceAvailable) {
 
   // Inject failure and trigger unhealthy state
   mock_persister_ptr_->InjectFailure("disk full");
-  persister_->Append(MakeEntry(1, 1, "cmd"));
-  persister_->FlushSync();
+  persister_->Append(MakeEntry(1, 1, "before recovery"));
+  EXPECT_FALSE(persister_->FlushSync().ok());
   EXPECT_FALSE(persister_->IsHealthy());
 
   // Clear the underlying failure
   mock_persister_ptr_->ClearFailure();
 
   // Next append should recover automatically because /tmp has space
-  persister_->Append(MakeEntry(2, 1, "cmd"));
+  persister_->Append(MakeEntry(2, 2, "after recovery"));
   auto status = persister_->FlushSync();
 
   EXPECT_TRUE(status.ok());
   EXPECT_TRUE(persister_->IsHealthy());
-  EXPECT_EQ(mock_persister_ptr_->EntryCount(), 2);
+  std::vector<RaftLogEntry> restored;
+  ASSERT_TRUE(persister_->Restore(1, restored).ok());
+  ASSERT_EQ(restored.size(), 2u);
+  EXPECT_EQ(restored[0].index_, 1u);
+  EXPECT_EQ(restored[0].term_, 1u);
+  EXPECT_EQ(restored[0].data_, "before recovery");
+  EXPECT_EQ(restored[1].index_, 2u);
+  EXPECT_EQ(restored[1].term_, 2u);
+  EXPECT_EQ(restored[1].data_, "after recovery");
 }
 
 TEST_F(LogPersisterTest, CheckDiskSpaceFailsWhenLimitTooHigh) {

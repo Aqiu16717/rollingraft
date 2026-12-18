@@ -1,4 +1,5 @@
 #include <chrono>
+#include <future>
 #include <thread>
 
 #include "rollingraft/log_persister.h"
@@ -371,21 +372,21 @@ TEST_F(LogPersisterGroupCommitTest, SyncBatchesMultipleEntries) {
 TEST_F(LogPersisterGroupCommitTest, CallbackFiresOnSyncFailure) {
   persister_->Start();
 
-  bool callback_fired = false;
-  Status callback_status;
+  auto callback = std::make_shared<std::promise<Status>>();
+  auto result = callback->get_future();
+  persister_->Append(MakeEntry(1, 1, "cmd"),
+                     [callback](Status status) { callback->set_value(status); });
 
-  persister_->Append(MakeEntry(1, 1, "cmd"), [&callback_fired, &callback_status](Status s) {
-    callback_fired = true;
-    callback_status = s;
-  });
-
-  persister_->FlushSync();
+  ASSERT_TRUE(persister_->FlushSync().ok());
+  ASSERT_EQ(mock_persister_ptr_->EntryCount(), 1u);
   mock_persister_ptr_->InjectFailure("fsync failed");
 
-  auto status = persister_->Sync();
-  EXPECT_FALSE(status.ok());
-  EXPECT_TRUE(callback_fired);
+  EXPECT_FALSE(persister_->Sync().ok());
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  const auto callback_status = result.get();
   EXPECT_FALSE(callback_status.ok());
+  EXPECT_EQ(callback_status.GetMessage(), "fsync failed");
+  persister_->Stop();
   EXPECT_FALSE(persister_->IsHealthy());
 }
 

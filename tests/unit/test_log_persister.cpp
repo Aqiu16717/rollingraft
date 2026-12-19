@@ -1,4 +1,5 @@
 #include <chrono>
+#include <future>
 #include <thread>
 
 #include "rollingraft/log_persister.h"
@@ -175,26 +176,24 @@ TEST_F(LogPersisterTest, CallbackFiresAfterFlush) {
   EXPECT_TRUE(callback_status.ok());
 }
 
-TEST_F(LogPersisterTest, CallbackFiresOnFailure) {
+TEST_F(LogPersisterTest, FailedWriteCallbackFiresOnceAcrossRetry) {
   persister_->Start();
-
-  // Inject failure
   mock_persister_ptr_->InjectFailure("disk full");
 
-  bool callback_fired = false;
-  Status callback_status;
+  auto callback_results = std::make_shared<std::vector<Status>>();
+  persister_->Append(MakeEntry(1, 1, "first"),
+                     [callback_results](Status status) { callback_results->push_back(status); });
+  EXPECT_FALSE(persister_->FlushSync().ok());
 
-  persister_->Append(MakeEntry(1, 1, "cmd"), [&callback_fired, &callback_status](Status s) {
-    callback_fired = true;
-    callback_status = s;
-  });
+  mock_persister_ptr_->ClearFailure();
+  persister_->Append(MakeEntry(2, 1, "second"));
+  ASSERT_TRUE(persister_->FlushSync().ok());
+  EXPECT_EQ(mock_persister_ptr_->EntryCount(), 2u);
+  persister_->Stop();
 
-  // Force flush (will fail)
-  persister_->FlushSync();
-
-  // Callback should fire with error
-  EXPECT_TRUE(callback_fired);
-  EXPECT_FALSE(callback_status.ok());
+  ASSERT_EQ(callback_results->size(), 1u);
+  EXPECT_FALSE(callback_results->front().ok());
+  EXPECT_NE(callback_results->front().GetMessage().find("disk full"), std::string::npos);
 }
 
 TEST_F(LogPersisterTest, AppendSyncWaitsForFlush) {
@@ -225,7 +224,9 @@ TEST_F(LogPersisterTest, AppendSyncReturnsErrorOnFailure) {
 
   auto status = persister_->AppendSync(MakeEntry(1, 1, "cmd"));
 
-  EXPECT_FALSE(status.ok());
+  ASSERT_FALSE(status.ok());
+  EXPECT_NE(status.GetMessage().find("disk full"), std::string::npos);
+  EXPECT_EQ(mock_persister_ptr_->EntryCount(), 0u);
 }
 
 TEST_F(LogPersisterTest, RecoversWhenDiskSpaceAvailable) {
@@ -233,20 +234,28 @@ TEST_F(LogPersisterTest, RecoversWhenDiskSpaceAvailable) {
 
   // Inject failure and trigger unhealthy state
   mock_persister_ptr_->InjectFailure("disk full");
-  persister_->Append(MakeEntry(1, 1, "cmd"));
-  persister_->FlushSync();
+  persister_->Append(MakeEntry(1, 1, "before recovery"));
+  EXPECT_FALSE(persister_->FlushSync().ok());
   EXPECT_FALSE(persister_->IsHealthy());
 
   // Clear the underlying failure
   mock_persister_ptr_->ClearFailure();
 
   // Next append should recover automatically because /tmp has space
-  persister_->Append(MakeEntry(2, 1, "cmd"));
+  persister_->Append(MakeEntry(2, 2, "after recovery"));
   auto status = persister_->FlushSync();
 
   EXPECT_TRUE(status.ok());
   EXPECT_TRUE(persister_->IsHealthy());
-  EXPECT_EQ(mock_persister_ptr_->EntryCount(), 2);
+  std::vector<RaftLogEntry> restored;
+  ASSERT_TRUE(persister_->Restore(1, restored).ok());
+  ASSERT_EQ(restored.size(), 2u);
+  EXPECT_EQ(restored[0].index_, 1u);
+  EXPECT_EQ(restored[0].term_, 1u);
+  EXPECT_EQ(restored[0].data_, "before recovery");
+  EXPECT_EQ(restored[1].index_, 2u);
+  EXPECT_EQ(restored[1].term_, 2u);
+  EXPECT_EQ(restored[1].data_, "after recovery");
 }
 
 TEST_F(LogPersisterTest, CheckDiskSpaceFailsWhenLimitTooHigh) {
@@ -361,21 +370,21 @@ TEST_F(LogPersisterGroupCommitTest, SyncBatchesMultipleEntries) {
 TEST_F(LogPersisterGroupCommitTest, CallbackFiresOnSyncFailure) {
   persister_->Start();
 
-  bool callback_fired = false;
-  Status callback_status;
+  auto callback = std::make_shared<std::promise<Status>>();
+  auto result = callback->get_future();
+  persister_->Append(MakeEntry(1, 1, "cmd"),
+                     [callback](Status status) { callback->set_value(status); });
 
-  persister_->Append(MakeEntry(1, 1, "cmd"), [&callback_fired, &callback_status](Status s) {
-    callback_fired = true;
-    callback_status = s;
-  });
-
-  persister_->FlushSync();
+  ASSERT_TRUE(persister_->FlushSync().ok());
+  ASSERT_EQ(mock_persister_ptr_->EntryCount(), 1u);
   mock_persister_ptr_->InjectFailure("fsync failed");
 
-  auto status = persister_->Sync();
-  EXPECT_FALSE(status.ok());
-  EXPECT_TRUE(callback_fired);
+  EXPECT_FALSE(persister_->Sync().ok());
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  const auto callback_status = result.get();
   EXPECT_FALSE(callback_status.ok());
+  EXPECT_EQ(callback_status.GetMessage(), "fsync failed");
+  persister_->Stop();
   EXPECT_FALSE(persister_->IsHealthy());
 }
 

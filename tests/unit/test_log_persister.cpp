@@ -176,26 +176,24 @@ TEST_F(LogPersisterTest, CallbackFiresAfterFlush) {
   EXPECT_TRUE(callback_status.ok());
 }
 
-TEST_F(LogPersisterTest, CallbackFiresOnFailure) {
+TEST_F(LogPersisterTest, FailedWriteCallbackFiresOnceAcrossRetry) {
   persister_->Start();
-
-  // Inject failure
   mock_persister_ptr_->InjectFailure("disk full");
 
-  bool callback_fired = false;
-  Status callback_status;
+  auto callback_results = std::make_shared<std::vector<Status>>();
+  persister_->Append(MakeEntry(1, 1, "first"),
+                     [callback_results](Status status) { callback_results->push_back(status); });
+  EXPECT_FALSE(persister_->FlushSync().ok());
 
-  persister_->Append(MakeEntry(1, 1, "cmd"), [&callback_fired, &callback_status](Status s) {
-    callback_fired = true;
-    callback_status = s;
-  });
+  mock_persister_ptr_->ClearFailure();
+  persister_->Append(MakeEntry(2, 1, "second"));
+  ASSERT_TRUE(persister_->FlushSync().ok());
+  EXPECT_EQ(mock_persister_ptr_->EntryCount(), 2u);
+  persister_->Stop();
 
-  // Force flush (will fail)
-  persister_->FlushSync();
-
-  // Callback should fire with error
-  EXPECT_TRUE(callback_fired);
-  EXPECT_FALSE(callback_status.ok());
+  ASSERT_EQ(callback_results->size(), 1u);
+  EXPECT_FALSE(callback_results->front().ok());
+  EXPECT_NE(callback_results->front().GetMessage().find("disk full"), std::string::npos);
 }
 
 TEST_F(LogPersisterTest, AppendSyncWaitsForFlush) {

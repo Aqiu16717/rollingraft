@@ -1,4 +1,5 @@
 #include <chrono>
+#include <future>
 #include <thread>
 
 #include "rollingraft/log_persister.h"
@@ -247,6 +248,51 @@ TEST_F(LogPersisterTest, RecoversWhenDiskSpaceAvailable) {
   EXPECT_TRUE(status.ok());
   EXPECT_TRUE(persister_->IsHealthy());
   EXPECT_EQ(mock_persister_ptr_->EntryCount(), 2);
+}
+
+TEST_F(LogPersisterTest, RetriesFailedBatchBeforeNewEntries) {
+  class RecordingPersister : public MockPersister {
+   public:
+    Status AppendEntries(const std::vector<RaftLogEntry>& entries) override {
+      const auto status = MockPersister::AppendEntries(entries);
+      if (status.ok()) {
+        for (const auto& entry : entries) {
+          written_indices.push_back(entry.index_);
+        }
+      }
+      return status;
+    }
+
+    std::vector<uint64_t> written_indices;
+  };
+
+  auto backend = std::make_unique<RecordingPersister>();
+  auto* recording = backend.get();
+  recording->InjectFailure("write failed");
+  LogPersistenceConfig config;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncEveryWrite;
+  LogPersister log(std::move(backend), config);
+  std::promise<void> appended;
+  auto ready = appended.get_future();
+  const auto next = MakeEntry(2, 1, "next");
+
+  log.Start();
+  // The failure callback runs before the failed batch is returned to the buffer.
+  log.Append(MakeEntry(1, 1, "retry"), [&](Status status) {
+    EXPECT_FALSE(status.ok());
+    recording->ClearFailure();
+    log.Append(next);
+    appended.set_value();
+  });
+
+  const auto callback_result = ready.wait_for(std::chrono::seconds(2));
+  if (callback_result != std::future_status::ready) {
+    log.Stop();
+  }
+  ASSERT_EQ(callback_result, std::future_status::ready);
+  EXPECT_TRUE(log.FlushSync().ok());
+  log.Stop();
+  EXPECT_EQ(recording->written_indices, (std::vector<uint64_t>{1, 2}));
 }
 
 TEST_F(LogPersisterTest, CheckDiskSpaceFailsWhenLimitTooHigh) {

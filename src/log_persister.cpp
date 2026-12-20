@@ -513,10 +513,10 @@ bool LogPersister::DoFlush() {
     }
     healthy_ = false;
 
-    // Put entries back to buffer
+    // Retry this batch before entries appended during the flush.
     {
       std::lock_guard<std::mutex> lock(buffer_mutex_);
-      buffer_.insert(buffer_.end(), std::make_move_iterator(batch.begin()),
+      buffer_.insert(buffer_.begin(), std::make_move_iterator(batch.begin()),
                      std::make_move_iterator(batch.end()));
       flush_in_progress_ = false;
     }
@@ -551,10 +551,10 @@ bool LogPersister::DoFlush() {
       }
     }
 
-    // Put entries back to buffer for retry
+    // Retry this batch before entries appended during the flush.
     {
       std::lock_guard<std::mutex> lock(buffer_mutex_);
-      buffer_.insert(buffer_.end(), std::make_move_iterator(batch.begin()),
+      buffer_.insert(buffer_.begin(), std::make_move_iterator(batch.begin()),
                      std::make_move_iterator(batch.end()));
       flush_in_progress_ = false;
     }

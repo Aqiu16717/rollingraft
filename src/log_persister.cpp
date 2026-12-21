@@ -409,13 +409,13 @@ void LogPersister::BackgroundFlushLoop() {
     flush_cv_.wait_for(lock, timeout,
                        [this] { return !running_ || buffer_.size() >= config_.batch_size; });
 
-    // Release lock before flushing
-    lock.unlock();
-
-    // Perform the flush (without sync — sync is handled by BackgroundSyncLoop)
-    if (!buffer_.empty()) {
-      DoFlush();
+    if (buffer_.empty()) {
+      continue;
     }
+
+    // DoFlush acquires the buffer lock to take the batch.
+    lock.unlock();
+    DoFlush();
   }
 
   LOG_DEBUG("LogPersister background flush thread stopped");

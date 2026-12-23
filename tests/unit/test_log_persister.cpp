@@ -47,6 +47,34 @@ TEST_F(LogPersisterTest, BasicStartStop) {
   EXPECT_NO_THROW(persister_->Stop());
 }
 
+TEST_F(LogPersisterTest, StopPersistsPendingEntry) {
+  auto backend = std::make_unique<MockPersister>();
+  auto* recording = backend.get();
+  LogPersistenceConfig config;
+  config.batch_size = 10;
+  config.batch_interval_ms = 10000;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncEveryWrite;
+  LogPersister log(std::move(backend), config);
+
+  log.Start();
+  auto callback = std::make_shared<std::promise<Status>>();
+  auto result = callback->get_future();
+  log.Append(MakeEntry(1, 1, "pending"),
+             [callback](Status status) { callback->set_value(status); });
+  EXPECT_EQ(log.GetPendingCount(), 1u);
+  EXPECT_EQ(recording->GetSyncCount(), 0u);
+
+  log.Stop();
+
+  EXPECT_EQ(log.GetPendingCount(), 0u);
+  EXPECT_EQ(recording->GetSyncCount(), 1u);
+  RaftLogEntry stored;
+  ASSERT_TRUE(recording->GetEntry(1, stored).ok());
+  EXPECT_EQ(stored.data_, "pending");
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_TRUE(result.get().ok());
+}
+
 TEST_F(LogPersisterTest, AppendIncreasesPendingCount) {
   persister_->Start();
 

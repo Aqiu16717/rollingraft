@@ -75,6 +75,32 @@ TEST_F(LogPersisterTest, StopPersistsPendingEntry) {
   EXPECT_TRUE(result.get().ok());
 }
 
+TEST_F(LogPersisterTest, StopWakesGroupSyncAndPersistsEntry) {
+  auto backend = std::make_unique<MockPersister>();
+  auto* recording = backend.get();
+  LogPersistenceConfig config;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncAdaptive;
+  config.group_commit_interval_ms = 3000;
+  config.group_commit_max_entries = 100;
+  LogPersister log(std::move(backend), config);
+
+  log.Start();
+  auto callback = std::make_shared<std::promise<Status>>();
+  auto result = callback->get_future();
+  log.Append(MakeEntry(1, 1, "pending sync"),
+             [callback](Status status) { callback->set_value(status); });
+  ASSERT_TRUE(log.FlushSync().ok());
+  ASSERT_EQ(recording->EntryCount(), 1u);
+  EXPECT_EQ(recording->GetSyncCount(), 0u);
+
+  const auto start = std::chrono::steady_clock::now();
+  log.Stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+  EXPECT_EQ(recording->GetSyncCount(), 1u);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_TRUE(result.get().ok());
+}
+
 TEST_F(LogPersisterTest, AppendIncreasesPendingCount) {
   persister_->Start();
 

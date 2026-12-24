@@ -98,6 +98,11 @@ void LogPersister::Stop() {
     flush_thread_.join();
   }
   if (sync_thread_.joinable()) {
+    {
+      // Synchronize with the sync thread entering its timed wait.
+      std::lock_guard<std::mutex> lock(controller_mutex_);
+      sync_cv_.notify_all();
+    }
     sync_thread_.join();
   }
 

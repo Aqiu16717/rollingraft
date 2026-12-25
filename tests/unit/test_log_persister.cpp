@@ -101,6 +101,32 @@ TEST_F(LogPersisterTest, StopWakesGroupSyncAndPersistsEntry) {
   EXPECT_TRUE(result.get().ok());
 }
 
+TEST_F(LogPersisterTest, StopReportsFinalSyncError) {
+  auto backend = std::make_unique<MockPersister>();
+  auto* recording = backend.get();
+  LogPersistenceConfig config;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncByBatchSize;
+  config.group_commit_max_entries = 100;
+  LogPersister log(std::move(backend), config);
+
+  log.Start();
+  auto callback = std::make_shared<std::promise<Status>>();
+  auto result = callback->get_future();
+  log.Append(MakeEntry(1, 1, "pending sync"),
+             [callback](Status status) { callback->set_value(status); });
+  ASSERT_TRUE(log.FlushSync().ok());
+  ASSERT_EQ(recording->EntryCount(), 1u);
+  ASSERT_EQ(recording->GetSyncCount(), 0u);
+  recording->InjectFailure("final fsync failed");
+
+  log.Stop();
+
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  const auto status = result.get();
+  EXPECT_FALSE(status.ok());
+  EXPECT_EQ(status.GetMessage(), "final fsync failed");
+}
+
 TEST_F(LogPersisterTest, AppendIncreasesPendingCount) {
   persister_->Start();
 

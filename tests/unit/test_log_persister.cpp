@@ -125,6 +125,8 @@ TEST_F(LogPersisterTest, StopReportsFinalSyncError) {
   const auto status = result.get();
   EXPECT_FALSE(status.ok());
   EXPECT_EQ(status.GetMessage(), "final fsync failed");
+  EXPECT_FALSE(log.IsHealthy());
+  EXPECT_NE(log.GetLastError().find("final fsync failed"), std::string::npos);
 }
 
 TEST_F(LogPersisterTest, AppendIncreasesPendingCount) {

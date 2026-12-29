@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <memory>
 #include <regex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -12,6 +13,17 @@
 #include <gtest/gtest.h>
 
 using namespace rollingraft;
+
+TEST(EphemeralPortTest, AllocatesDistinctPortsWithinEachBatch) {
+  constexpr size_t batch_size = 64;
+  // Repeated allocations also exercise allocators that reuse recently released ports.
+  for (int batch = 0; batch < 32; ++batch) {
+    const auto ports = AllocateEphemeralPorts(batch_size);
+    ASSERT_EQ(ports.size(), batch_size);
+    const std::set<uint16_t> unique_ports(ports.begin(), ports.end());
+    ASSERT_EQ(unique_ports.size(), ports.size()) << "batch " << batch;
+  }
+}
 
 class MetricsEndpointTest : public ::testing::Test {
  protected:

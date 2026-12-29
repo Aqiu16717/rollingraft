@@ -2,9 +2,8 @@
  * @file ephemeral_port.h
  * @brief Ephemeral port allocator for integration tests
  *
- * Binds an ASIO acceptor to :0 to obtain a kernel-assigned ephemeral port,
- * then immediately releases it. Tests can re-bind to the same port safely
- * because SO_REUSEADDR is set on both sides.
+ * Binds ASIO acceptors to :0 and keeps them open until the entire batch
+ * has been allocated.
  */
 
 #pragma once
@@ -19,9 +18,8 @@ namespace rollingraft {
 /**
  * Allocate a set of ephemeral TCP ports on 127.0.0.1.
  *
- * Each port is discovered by briefly binding an ASIO acceptor to :0,
- * reading the kernel-assigned port number, and closing the acceptor.
- * SO_REUSEADDR is set so that the test code can re-bind immediately.
+ * The acceptors reserve distinct ports within the batch. The reservations
+ * are released when this function returns.
  *
  * @param count Number of ports to allocate
  * @return Vector of port numbers (e.g., {54321, 54322, 54323})
@@ -31,13 +29,15 @@ inline std::vector<uint16_t> AllocateEphemeralPorts(size_t count) {
   ports.reserve(count);
 
   asio::io_context io;
+  std::vector<asio::ip::tcp::acceptor> reservations;
+  reservations.reserve(count);
   for (size_t i = 0; i < count; ++i) {
-    asio::ip::tcp::acceptor acceptor(io);
+    auto& acceptor = reservations.emplace_back(io);
     acceptor.open(asio::ip::tcp::v4());
     acceptor.set_option(asio::ip::tcp::acceptor::reuse_address(true));
     acceptor.bind(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+    acceptor.listen();
     ports.push_back(acceptor.local_endpoint().port());
-    acceptor.close();
   }
 
   return ports;

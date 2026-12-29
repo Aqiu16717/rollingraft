@@ -1,4 +1,5 @@
 #include <chrono>
+#include <future>
 #include <thread>
 
 #include "rollingraft/log_persister.h"
@@ -44,6 +45,88 @@ class LogPersisterTest : public ::testing::Test {
 TEST_F(LogPersisterTest, BasicStartStop) {
   EXPECT_NO_THROW(persister_->Start());
   EXPECT_NO_THROW(persister_->Stop());
+}
+
+TEST_F(LogPersisterTest, StopPersistsPendingEntry) {
+  auto backend = std::make_unique<MockPersister>();
+  auto* recording = backend.get();
+  LogPersistenceConfig config;
+  config.batch_size = 10;
+  config.batch_interval_ms = 10000;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncEveryWrite;
+  LogPersister log(std::move(backend), config);
+
+  log.Start();
+  auto callback = std::make_shared<std::promise<Status>>();
+  auto result = callback->get_future();
+  log.Append(MakeEntry(1, 1, "pending"),
+             [callback](Status status) { callback->set_value(status); });
+  EXPECT_EQ(log.GetPendingCount(), 1u);
+  EXPECT_EQ(recording->GetSyncCount(), 0u);
+
+  log.Stop();
+
+  EXPECT_EQ(log.GetPendingCount(), 0u);
+  EXPECT_EQ(recording->GetSyncCount(), 1u);
+  RaftLogEntry stored;
+  ASSERT_TRUE(recording->GetEntry(1, stored).ok());
+  EXPECT_EQ(stored.data_, "pending");
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_TRUE(result.get().ok());
+}
+
+TEST_F(LogPersisterTest, StopWakesGroupSyncAndPersistsEntry) {
+  auto backend = std::make_unique<MockPersister>();
+  auto* recording = backend.get();
+  LogPersistenceConfig config;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncAdaptive;
+  config.group_commit_interval_ms = 3000;
+  config.group_commit_max_entries = 100;
+  LogPersister log(std::move(backend), config);
+
+  log.Start();
+  auto callback = std::make_shared<std::promise<Status>>();
+  auto result = callback->get_future();
+  log.Append(MakeEntry(1, 1, "pending sync"),
+             [callback](Status status) { callback->set_value(status); });
+  ASSERT_TRUE(log.FlushSync().ok());
+  ASSERT_EQ(recording->EntryCount(), 1u);
+  EXPECT_EQ(recording->GetSyncCount(), 0u);
+
+  const auto start = std::chrono::steady_clock::now();
+  log.Stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+  EXPECT_EQ(recording->GetSyncCount(), 1u);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_TRUE(result.get().ok());
+}
+
+TEST_F(LogPersisterTest, StopReportsFinalSyncError) {
+  auto backend = std::make_unique<MockPersister>();
+  auto* recording = backend.get();
+  LogPersistenceConfig config;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncByBatchSize;
+  config.group_commit_max_entries = 100;
+  LogPersister log(std::move(backend), config);
+
+  log.Start();
+  auto callback = std::make_shared<std::promise<Status>>();
+  auto result = callback->get_future();
+  log.Append(MakeEntry(1, 1, "pending sync"),
+             [callback](Status status) { callback->set_value(status); });
+  ASSERT_TRUE(log.FlushSync().ok());
+  ASSERT_EQ(recording->EntryCount(), 1u);
+  ASSERT_EQ(recording->GetSyncCount(), 0u);
+  recording->InjectFailure("final fsync failed");
+
+  log.Stop();
+
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  const auto status = result.get();
+  EXPECT_FALSE(status.ok());
+  EXPECT_EQ(status.GetMessage(), "final fsync failed");
+  EXPECT_FALSE(log.IsHealthy());
+  EXPECT_NE(log.GetLastError().find("final fsync failed"), std::string::npos);
 }
 
 TEST_F(LogPersisterTest, AppendIncreasesPendingCount) {
@@ -247,6 +330,51 @@ TEST_F(LogPersisterTest, RecoversWhenDiskSpaceAvailable) {
   EXPECT_TRUE(status.ok());
   EXPECT_TRUE(persister_->IsHealthy());
   EXPECT_EQ(mock_persister_ptr_->EntryCount(), 2);
+}
+
+TEST_F(LogPersisterTest, RetriesFailedBatchBeforeNewEntries) {
+  class RecordingPersister : public MockPersister {
+   public:
+    Status AppendEntries(const std::vector<RaftLogEntry>& entries) override {
+      const auto status = MockPersister::AppendEntries(entries);
+      if (status.ok()) {
+        for (const auto& entry : entries) {
+          written_indices.push_back(entry.index_);
+        }
+      }
+      return status;
+    }
+
+    std::vector<uint64_t> written_indices;
+  };
+
+  auto backend = std::make_unique<RecordingPersister>();
+  auto* recording = backend.get();
+  recording->InjectFailure("write failed");
+  LogPersistenceConfig config;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncEveryWrite;
+  LogPersister log(std::move(backend), config);
+  std::promise<void> appended;
+  auto ready = appended.get_future();
+  const auto next = MakeEntry(2, 1, "next");
+
+  log.Start();
+  // The failure callback runs before the failed batch is returned to the buffer.
+  log.Append(MakeEntry(1, 1, "retry"), [&](Status status) {
+    EXPECT_FALSE(status.ok());
+    recording->ClearFailure();
+    log.Append(next);
+    appended.set_value();
+  });
+
+  const auto callback_result = ready.wait_for(std::chrono::seconds(2));
+  if (callback_result != std::future_status::ready) {
+    log.Stop();
+  }
+  ASSERT_EQ(callback_result, std::future_status::ready);
+  EXPECT_TRUE(log.FlushSync().ok());
+  log.Stop();
+  EXPECT_EQ(recording->written_indices, (std::vector<uint64_t>{1, 2}));
 }
 
 TEST_F(LogPersisterTest, CheckDiskSpaceFailsWhenLimitTooHigh) {

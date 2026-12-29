@@ -98,6 +98,11 @@ void LogPersister::Stop() {
     flush_thread_.join();
   }
   if (sync_thread_.joinable()) {
+    {
+      // Synchronize with the sync thread entering its timed wait.
+      std::lock_guard<std::mutex> lock(controller_mutex_);
+      sync_cv_.notify_all();
+    }
     sync_thread_.join();
   }
 
@@ -110,6 +115,11 @@ void LogPersister::Stop() {
       if (sync_status.ok()) {
         group_commit_controller_->OnSyncSuccess(range->second);
       } else {
+        {
+          std::lock_guard<std::mutex> lock(error_mutex_);
+          last_error_ = sync_status.ToString();
+        }
+        healthy_ = false;
         group_commit_controller_->OnSyncFailure(range->second, sync_status);
         LOG_ERROR("Final group commit sync failed: {}", sync_status.ToString());
       }
@@ -409,13 +419,13 @@ void LogPersister::BackgroundFlushLoop() {
     flush_cv_.wait_for(lock, timeout,
                        [this] { return !running_ || buffer_.size() >= config_.batch_size; });
 
-    // Release lock before flushing
-    lock.unlock();
-
-    // Perform the flush (without sync — sync is handled by BackgroundSyncLoop)
-    if (!buffer_.empty()) {
-      DoFlush();
+    if (buffer_.empty()) {
+      continue;
     }
+
+    // DoFlush acquires the buffer lock to take the batch.
+    lock.unlock();
+    DoFlush();
   }
 
   LOG_DEBUG("LogPersister background flush thread stopped");
@@ -513,10 +523,10 @@ bool LogPersister::DoFlush() {
     }
     healthy_ = false;
 
-    // Put entries back to buffer
+    // Retry this batch before entries appended during the flush.
     {
       std::lock_guard<std::mutex> lock(buffer_mutex_);
-      buffer_.insert(buffer_.end(), std::make_move_iterator(batch.begin()),
+      buffer_.insert(buffer_.begin(), std::make_move_iterator(batch.begin()),
                      std::make_move_iterator(batch.end()));
       flush_in_progress_ = false;
     }
@@ -551,10 +561,10 @@ bool LogPersister::DoFlush() {
       }
     }
 
-    // Put entries back to buffer for retry
+    // Retry this batch before entries appended during the flush.
     {
       std::lock_guard<std::mutex> lock(buffer_mutex_);
-      buffer_.insert(buffer_.end(), std::make_move_iterator(batch.begin()),
+      buffer_.insert(buffer_.begin(), std::make_move_iterator(batch.begin()),
                      std::make_move_iterator(batch.end()));
       flush_in_progress_ = false;
     }

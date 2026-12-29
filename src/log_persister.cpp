@@ -477,12 +477,12 @@ void LogPersister::BackgroundSyncLoop() {
     if (sync_status.ok()) {
       group_commit_controller_->OnSyncSuccess(range->second);
     } else {
-      group_commit_controller_->OnSyncFailure(range->second, sync_status);
-      healthy_ = false;
       {
         std::lock_guard<std::mutex> err_lock(error_mutex_);
         last_error_ = sync_status.ToString();
       }
+      healthy_ = false;
+      group_commit_controller_->OnSyncFailure(range->second, sync_status);
       LOG_ERROR("LogPersister group commit sync failed: {}", sync_status.ToString());
     }
 

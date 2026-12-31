@@ -529,6 +529,10 @@ TEST_F(LogPersisterGroupCommitTest, BackgroundSyncReportsErrorBeforeAllCallbacks
       EXPECT_EQ(status.GetMessage(), "background fsync failed");
       EXPECT_FALSE(log.IsHealthy());
       EXPECT_NE(log.GetLastError().find("background fsync failed"), std::string::npos);
+      // Sync must also expose the original failure while the callback is running.
+      const auto sync_status = log.Sync();
+      EXPECT_FALSE(sync_status.ok());
+      EXPECT_NE(sync_status.GetMessage().find("background fsync failed"), std::string::npos);
       callback->set_value();
     });
   }

@@ -262,11 +262,14 @@ class LogPersister {
   size_t GetPendingCount() const;
 
   /**
-   * Explicitly sync all pending writes to durable storage.
+   * Sync writes already flushed to the persistence backend.
    *
-   * Blocks until all flushed-but-not-yet-synced data is durable.
-   * No-op if group commit is not enabled and the persister already
-   * syncs inline.
+   * Use FlushSync() first to drain buffered entries. With group commit
+   * enabled, this requests a sync from the running background worker
+   * and waits for it to finish. Without group commit, it calls the
+   * backend directly.
+   *
+   * @return The sync status, including the recorded failure or timeout.
    */
   Status Sync();
 

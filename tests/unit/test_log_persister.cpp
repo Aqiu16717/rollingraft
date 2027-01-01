@@ -507,6 +507,41 @@ TEST_F(LogPersisterGroupCommitTest, CallbackFiresOnSyncFailure) {
   EXPECT_FALSE(persister_->IsHealthy());
 }
 
+TEST_F(LogPersisterGroupCommitTest, BackgroundSyncReportsErrorBeforeAllCallbacks) {
+  class FailingSyncPersister : public MockPersister {
+   public:
+    Status Sync() override { return Status::Error("background fsync failed"); }
+  };
+
+  LogPersistenceConfig config;
+  constexpr size_t batch_size = 2;
+  config.batch_size = batch_size;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncByBatchSize;
+  config.group_commit_max_entries = batch_size;
+  LogPersister log(std::make_unique<FailingSyncPersister>(), config);
+  std::vector<std::future<void>> completions;
+
+  log.Start();
+  for (size_t index = 1; index <= batch_size; ++index) {
+    auto callback = std::make_shared<std::promise<void>>();
+    completions.push_back(callback->get_future());
+    log.Append(MakeEntry(index, 1, "pending sync"), [&log, callback](Status status) {
+      EXPECT_EQ(status.GetMessage(), "background fsync failed");
+      EXPECT_FALSE(log.IsHealthy());
+      EXPECT_NE(log.GetLastError().find("background fsync failed"), std::string::npos);
+      // Sync must also expose the original failure while the callback is running.
+      const auto sync_status = log.Sync();
+      EXPECT_FALSE(sync_status.ok());
+      EXPECT_NE(sync_status.GetMessage().find("background fsync failed"), std::string::npos);
+      callback->set_value();
+    });
+  }
+  for (auto& completion : completions) {
+    EXPECT_EQ(completion.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  }
+  log.Stop();
+}
+
 TEST_F(LogPersisterGroupCommitTest, SyncByBatchSizeThreshold) {
   LogPersistenceConfig config;
   config.batch_size = 10;

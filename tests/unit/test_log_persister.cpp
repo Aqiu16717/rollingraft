@@ -158,6 +158,38 @@ TEST_F(LogPersisterTest, BatchFlushReducesIO) {
   EXPECT_LE(mock_persister_ptr_->GetWriteCount(), 3);
 }
 
+TEST_F(LogPersisterTest, TruncateSuffixSkipsBackendWhenFlushFails) {
+  class RecordingPersister : public MockPersister {
+   public:
+    Status TruncateSuffix(uint64_t from_index) override {
+      truncate_called = true;
+      return MockPersister::TruncateSuffix(from_index);
+    }
+
+    bool truncate_called = false;
+  };
+
+  auto backend = std::make_unique<RecordingPersister>();
+  auto* recording = backend.get();
+  ASSERT_TRUE(recording->AppendEntries({MakeEntry(1, 1, "stored")}).ok());
+  recording->InjectFailure("write failed");
+  LogPersistenceConfig config;
+  config.batch_interval_ms = 10;
+  config.sync_policy = LogPersistenceConfig::SyncPolicy::kSyncEveryWrite;
+  LogPersister log(std::move(backend), config);
+
+  log.Start();
+  log.Append(MakeEntry(2, 1, "buffered"));
+  const auto status = log.TruncateSuffix(1);
+
+  EXPECT_FALSE(status.ok());
+  EXPECT_NE(status.GetMessage().find("write failed"), std::string::npos);
+  EXPECT_FALSE(recording->truncate_called);
+  EXPECT_EQ(recording->EntryCount(), 1u);
+  recording->ClearFailure();
+  log.Stop();
+}
+
 TEST_F(LogPersisterTest, RestoreReturnsEntries) {
   // Pre-populate mock persister
   std::vector<RaftLogEntry> entries;
